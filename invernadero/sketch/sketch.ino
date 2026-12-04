@@ -18,7 +18,7 @@
  *    4. Mini interfaz en la LCD (rota las pantallas que apliquen):
  *         "!! ALARMA !! 1/2" / "Temp ALTA: 35C"     <- hay alarma
  *         "No se detecta:"   / "DHT11 Agua"         <- falta algún sensor
- *         "Arduino NO"       / "conectado a PC"     <- sin MQTT
+ *         "Arduino NO"       / "conectado a PC"     <- sin MQTT (si AVISAR_SIN_PC)
  *         "Todo detectado"   / "con normalidad"     <- todo bien
  *       y después clima y agua/luz.
  *    5. Manda cada lectura al lado Linux por el Bridge:
@@ -43,7 +43,9 @@
  *                   (muchos módulos dan MENOS valor con más luz:
  *                    si te pasa, pon LUZ_INVERTIDA = true)
  *
- *  Buzzer         + -> D8       - -> GND   (buzzer ACTIVO)
+ *  Buzzer         + -> D3       - -> GND   (buzzer ACTIVO)
+ *                 (con resistencia de 100 ohm en serie, de cualquier lado)
+ *                 Si es MÓDULO de 3 pines: I/O -> D3, VCC -> 5V, GND -> GND
  *
  *  LCD I2C        VCC -> 5V  GND -> GND  SDA -> SDA  SCL -> SCL
  *                 (los pines SDA/SCL junto a AREF)
@@ -53,14 +55,15 @@
  *
  * ----------------------------------------------------------------------------
  *  LIBRERÍAS
- *    - DHT11              (Dhruba Saha)      -> #include <DHT11.h>
+ *    - DHT11: NO se usa librería. La librería DHT11 (Dhruba Saha) tiene esperas
+ *      sin límite de tiempo y en el UNO Q congelaba el programa al conectar el
+ *      sensor. Se lee con leerDHT11() (BLOQUE 4), que siempre tiene timeout.
  *    - LiquidCrystal I2C  (Frank de Brabander)
  *    - Arduino_RouterBridge viene incluida con el UNO Q
  * ============================================================================
  */
 
 #include <Arduino_RouterBridge.h>
-#include <DHT11.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
@@ -73,7 +76,7 @@
 #define PIN_DHT        2
 #define PIN_AGUA       A0
 #define PIN_LUZ        A1
-#define PIN_BUZZER     8
+#define PIN_BUZZER     3
 #define LCD_DIRECCION  0x27   // si la LCD no muestra nada, prueba 0x3F
 
 // --- Calibración (lectura cruda 0–1023) ---
@@ -107,18 +110,27 @@ const bool DETECTAR_ANALOGICOS = true;
 const int  UMBRAL_FLOTANTE     = 300;     // en lectura cruda (0–1023)
 const unsigned long TIMEOUT_MQTT = 15000; // sin aviso del Linux en 15 s = no conectado
 
+// ¿Mostrar en la LCD "Arduino NO conectado a PC"?
+// false = el invernadero funciona solo, sin la compu, y la LCD no lo menciona.
+// (Grafana sigue mostrando si está conectado o no.)
+const bool AVISAR_SIN_PC = false;
+
 // --- Tiempos (ms) ---
 const unsigned long INTERVALO_LECTURA  = 5000;  // leer sensores
 const unsigned long INTERVALO_PANTALLA = 3000;  // rotar pantallas sin alarma
 const unsigned long INTERVALO_ALERTA   = 2000;  // rotar pantallas con alarma
-const unsigned long INTERVALO_PITIDO   = 300;   // parpadeo del buzzer
+// Patrón del buzzer con alarma: 3 pitidos y una pausa (consume menos
+// corriente y molesta menos que sonar sin parar)
+const unsigned long PITIDO_ON    = 150;   // ms sonando
+const unsigned long PITIDO_OFF   = 150;   // ms callado entre pitidos
+const int           PITIDOS      = 3;     // pitidos por ráfaga
+const unsigned long PAUSA_PITIDO = 2000;  // ms de descanso entre ráfagas
 
 
 // ============================================================================
 //  BLOQUE 2: OBJETOS Y VARIABLES GLOBALES
 // ============================================================================
 
-DHT11             dht11(PIN_DHT);
 LiquidCrystal_I2C lcd(LCD_DIRECCION, 16, 2);
 
 // Estado de cada sensor respecto a su rango
@@ -161,13 +173,12 @@ int  pruebaAlto = 0, pruebaBajo = 0;   // última prueba de pin al aire (monitor
 
 unsigned long ultimaLectura        = 0;
 unsigned long ultimoCambioPantalla = 0;
-unsigned long ultimoPitido         = 0;
 bool lcdPresente   = false;   // se revisa cada 5 s (se puede conectar después)
 unsigned long ultimoLatido = 0;
 bool estadoLed     = false;
 int  paginaLCD     = 0;
 int  firmaPrevia   = -1;      // para saber si cambió el estado general
-bool estadoBuzzer  = false;
+
 
 
 // ============================================================================
@@ -195,7 +206,7 @@ int bitsAlertas() {
   return ((lectura.estadoTemp + 1) & 3)       |
          (((lectura.estadoHum  + 1) & 3) << 2) |
          (((lectura.estadoAgua + 1) & 3) << 4) |
-         (((lectura.estadoLuz  + 1) & 3) << 6);
+         (1 << 6);   // luz siempre "OK" para Grafana (es solo aviso local)
 }
 
 // Manda la lectura completa al Python.
@@ -270,20 +281,104 @@ void imprimirDeteccion(int crudo, bool detectado) {
   Monitor.println(detectado ? "  -> detectado" : "  -> NO detectado");
 }
 
+// ---------------------------------------------------------------------------
+//  Lectura del DHT11 SIN librería, con límite de tiempo en cada espera.
+//  Protocolo: el MCU baja la línea 20 ms; el sensor contesta LOW 80 µs +
+//  HIGH 80 µs y luego manda 40 bits. Cada bit = LOW de 50 µs + HIGH de
+//  ~27 µs (bit 0) o ~70 µs (bit 1). Se MIDE cuánto dura cada HIGH.
+// ---------------------------------------------------------------------------
+const int DHT_OK          = 0;
+const int DHT_SIN_RESPUESTA = 1;   // nadie contestó -> sensor no conectado
+const int DHT_INCOMPLETO  = 2;     // contestó pero se cortó a medias
+const int DHT_CHECKSUM    = 3;     // llegaron los datos pero mal
+
+// Espera mientras el pin siga en 'nivel'. Devuelve cuántos µs duró ese
+// nivel, o -1 si pasaron más de 'maxUs' (así NUNCA se queda trabado).
+long duracionNivel(int nivel, unsigned long maxUs) {
+  unsigned long inicio = micros();
+  while (digitalRead(PIN_DHT) == nivel) {
+    if (micros() - inicio > maxUs) return -1;
+  }
+  return (long)(micros() - inicio);
+}
+
+int pulsosDHT = 0;   // cuántos pulsos se midieron en la última lectura (monitor)
+
+int leerDHT11(int &temperatura, int &humedad) {
+  uint8_t datos[5] = {0, 0, 0, 0, 0};
+  long altos[48];
+  int n = 0;
+
+  // 1) Señal de inicio: bajar la línea 20 ms y soltarla
+  pinMode(PIN_DHT, OUTPUT);
+  digitalWrite(PIN_DHT, LOW);
+  delay(20);
+  pinMode(PIN_DHT, INPUT_PULLUP);
+
+  // 2) Esperar a que el sensor conteste (baja la línea)
+  if (duracionNivel(HIGH, 1000) < 0) { pulsosDHT = 0; return DHT_SIN_RESPUESTA; }
+
+  // 3) Medir TODOS los pulsos en alto hasta que la línea se quede quieta.
+  //    En el UNO Q cambiar el pin a entrada es lento y a veces se pierde
+  //    el inicio de la respuesta; por eso no se asume dónde empiezan los
+  //    bits: se toman los ÚLTIMOS 40 pulsos (los anteriores son la respuesta).
+  while (n < 48) {
+    if (duracionNivel(LOW, 300) < 0) break;
+    long alto = duracionNivel(HIGH, 300);
+    if (alto < 0) break;            // la línea se quedó en alto = terminó
+    altos[n++] = alto;
+  }
+  pulsosDHT = n;
+  if (n < 40) return DHT_INCOMPLETO;
+
+  int inicio = n - 40;
+  for (int i = 0; i < 40; i++) {
+    datos[i / 8] <<= 1;
+    if (altos[inicio + i] > 45) datos[i / 8] |= 1;    // > 45 µs = bit 1
+  }
+
+  // 4) Verificar (el byte 5 es la suma de los otros 4) y que tenga sentido
+  if (datos[4] != (uint8_t)(datos[0] + datos[1] + datos[2] + datos[3])) {
+    return DHT_CHECKSUM;
+  }
+  if (datos[0] == 0 || datos[0] > 100 || datos[2] > 60) {
+    return DHT_CHECKSUM;   // todo en 0 o fuera de rango = lectura basura
+  }
+  humedad     = datos[0];
+  temperatura = datos[2];
+  return DHT_OK;
+}
+
+const char* textoErrorDHT(int e) {
+  switch (e) {
+    case DHT_SIN_RESPUESTA: return "no responde (¿conectado en D2?)";
+    case DHT_INCOMPLETO:    return "respuesta incompleta";
+    case DHT_CHECKSUM:      return "datos con error (checksum)";
+    default:                return "desconocido";
+  }
+}
+
 void leerDHT() {
   int t = 0, h = 0;
-  int resultado = dht11.readTemperatureHumidity(t, h);
-  confirmarDeteccion(resultado == 0, dhtDetectado, seguidasDHT);
+  int resultado = leerDHT11(t, h);
 
-  if (resultado != 0) {
+  // "Detectado" = el sensor CONTESTÓ (aunque un dato salga mal de vez en cuando)
+  confirmarDeteccion(resultado != DHT_SIN_RESPUESTA, dhtDetectado, seguidasDHT);
+
+  if (resultado != DHT_OK) {
     lectura.dhtOk = false;
     Monitor.print("[DHT11] Error: ");
-    Monitor.println(DHT11::getErrorString(resultado));
+    Monitor.print(textoErrorDHT(resultado));
+    Monitor.print("  (pulsos=");
+    Monitor.print(pulsosDHT);
+    Monitor.println(")");
     return;
   }
   lectura.temperatura = t;
   lectura.humedad     = h;
   lectura.dhtOk       = true;
+  Monitor.print("[DHT11] T="); Monitor.print(t);
+  Monitor.print("C H=");       Monitor.print(h); Monitor.println("%");
 }
 
 void leerAgua() {
@@ -356,21 +451,21 @@ void evaluarAlarma() {
   lectura.C = (lectura.estadoAgua != OK);
   lectura.D = (lectura.estadoLuz  != OK);
 
-  lectura.alarma = lectura.A || lectura.B || lectura.C || lectura.D;   // <-- función booleana
+  // La luz NO hace sonar la alarma (el fotorresistor es muy variable):
+  // si D = 1 solo se muestra un AVISO en la LCD.
+  lectura.alarma = lectura.A || lectura.B || lectura.C;   // <-- función booleana
 }
 
-// Buzzer intermitente sin delay()
+// Buzzer sin delay(): ráfagas de PITIDOS pitidos y luego una pausa
 void controlarBuzzer() {
   if (!lectura.alarma) {
-    estadoBuzzer = false;
     digitalWrite(PIN_BUZZER, LOW);
     return;
   }
-  if (millis() - ultimoPitido >= INTERVALO_PITIDO) {
-    ultimoPitido = millis();
-    estadoBuzzer = !estadoBuzzer;
-    digitalWrite(PIN_BUZZER, estadoBuzzer ? HIGH : LOW);
-  }
+  const unsigned long rafaga = PITIDOS * (PITIDO_ON + PITIDO_OFF);
+  unsigned long pos = millis() % (rafaga + PAUSA_PITIDO);
+  bool sonar = (pos < rafaga) && ((pos % (PITIDO_ON + PITIDO_OFF)) < PITIDO_ON);
+  digitalWrite(PIN_BUZZER, sonar ? HIGH : LOW);
 }
 
 
@@ -406,15 +501,11 @@ bool mensajeAlerta(int n, char* destino, size_t tam) {
     if (i == n) { snprintf(destino, tam, "Agua %s: %d%%", textoEstado(lectura.estadoAgua), lectura.agua); return true; }
     i++;
   }
-  if (lectura.D) {
-    if (i == n) { snprintf(destino, tam, "Luz %s: %d%%", textoEstado(lectura.estadoLuz), lectura.luz); return true; }
-    i++;
-  }
-  return false;
+  return false;   // la luz va aparte como AVISO (no es alarma)
 }
 
 int contarAlertas() {
-  return lectura.A + lectura.B + lectura.C + lectura.D;
+  return lectura.A + lectura.B + lectura.C;
 }
 
 // ---------------------------------------------------------------------------
@@ -442,10 +533,11 @@ void listaFaltantes(char* destino, size_t tam) {
 // Número que cambia cuando cambia algo importante (para refrescar la LCD ya)
 int firmaEstado() {
   return (lectura.alarma      ? 1  : 0) |
+         (lectura.D           ? 32 : 0) |
          (dhtDetectado        ? 0  : 2) |
          (aguaDetectada       ? 0  : 4) |
          (luzDetectada        ? 0  : 8) |
-         (arduinoConectado()  ? 0  : 16);
+         ((AVISAR_SIN_PC && !arduinoConectado()) ? 16 : 0);
 }
 
 // Arma la pantalla número n. Devuelve false si ya no hay más pantallas.
@@ -470,6 +562,15 @@ bool generarPagina(int n, char* l1, char* l2) {
     }
   }
 
+  if (lectura.D) {
+    if (i == n) {
+      snprintf(l1, T, "Aviso luz:");
+      snprintf(l2, T, "Luz %s: %d%%", textoEstado(lectura.estadoLuz), lectura.luz);
+      return true;
+    }
+    i++;
+  }
+
   if (contarFaltantes() > 0) {
     if (i == n) {
       snprintf(l1, T, "No se detecta:");
@@ -479,7 +580,7 @@ bool generarPagina(int n, char* l1, char* l2) {
     i++;
   }
 
-  if (!arduinoConectado()) {
+  if (AVISAR_SIN_PC && !arduinoConectado()) {
     if (i == n) {
       snprintf(l1, T, "Arduino NO");
       snprintf(l2, T, "conectado a PC");
@@ -490,7 +591,7 @@ bool generarPagina(int n, char* l1, char* l2) {
 
   if (lectura.alarma) return false;   // con alarma no se muestran datos normales
 
-  if (contarFaltantes() == 0 && arduinoConectado()) {
+  if (!lectura.D && contarFaltantes() == 0 && (arduinoConectado() || !AVISAR_SIN_PC)) {
     if (i == n) {
       snprintf(l1, T, "Todo detectado");
       snprintf(l2, T, "con normalidad");

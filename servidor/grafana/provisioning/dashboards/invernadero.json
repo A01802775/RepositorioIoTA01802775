@@ -8,7 +8,7 @@
   "timezone": "browser",
   "refresh": "5s",
   "schemaVersion": 39,
-  "version": 3,
+  "version": 51,
   "editable": true,
   "time": {
     "from": "now-1h",
@@ -52,7 +52,7 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "🌡️ Temperatura",
+      "title": "🌡️ Temperatura (DHT11)",
       "datasource": {
         "type": "mssql",
         "uid": "mssql-invernadero"
@@ -73,7 +73,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT TOP 1 temperatura FROM lecturas WHERE nodo = '$nodo' ORDER BY ts DESC"
+          "rawSql": "-- Último valor VÁLIDO (si un sensor falla un momento, se sigue viendo el número)\nSELECT TOP 1 temperatura FROM lecturas WHERE nodo = '$nodo' AND temperatura IS NOT NULL ORDER BY ts DESC"
         }
       ],
       "fieldConfig": {
@@ -116,12 +116,13 @@
         "textMode": "value",
         "justifyMode": "center",
         "orientation": "auto"
-      }
+      },
+      "description": "Temperatura del aire medida por el DHT11 (pin D2)."
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "💧 Humedad",
+      "title": "💧 Humedad del aire (DHT11)",
       "datasource": {
         "type": "mssql",
         "uid": "mssql-invernadero"
@@ -142,7 +143,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT TOP 1 humedad FROM lecturas WHERE nodo = '$nodo' ORDER BY ts DESC"
+          "rawSql": "-- Último valor VÁLIDO (si un sensor falla un momento, se sigue viendo el número)\nSELECT TOP 1 humedad FROM lecturas WHERE nodo = '$nodo' AND humedad IS NOT NULL ORDER BY ts DESC"
         }
       ],
       "fieldConfig": {
@@ -185,12 +186,13 @@
         "textMode": "value",
         "justifyMode": "center",
         "orientation": "auto"
-      }
+      },
+      "description": "Humedad del AIRE medida por el mismo DHT11 (su segunda lectura). No es el sensor de agua."
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "🪣 Nivel de agua",
+      "title": "🪣 Nivel de agua (sensor A0)",
       "datasource": {
         "type": "mssql",
         "uid": "mssql-invernadero"
@@ -211,7 +213,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT TOP 1 nivel_agua FROM lecturas WHERE nodo = '$nodo' ORDER BY ts DESC"
+          "rawSql": "-- Último valor VÁLIDO (si un sensor falla un momento, se sigue viendo el número)\nSELECT TOP 1 nivel_agua FROM lecturas WHERE nodo = '$nodo' AND nivel_agua IS NOT NULL ORDER BY ts DESC"
         }
       ],
       "fieldConfig": {
@@ -250,12 +252,13 @@
         "textMode": "value",
         "justifyMode": "center",
         "orientation": "auto"
-      }
+      },
+      "description": "Porcentaje del sensor rojo de nivel de agua (pin A0) que está mojado."
     },
     {
       "id": 4,
       "type": "stat",
-      "title": "☀️ Luz",
+      "title": "☀️ Luz (fotorresistor A1)",
       "datasource": {
         "type": "mssql",
         "uid": "mssql-invernadero"
@@ -276,7 +279,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT TOP 1 luz FROM lecturas WHERE nodo = '$nodo' ORDER BY ts DESC"
+          "rawSql": "-- Último valor VÁLIDO (si un sensor falla un momento, se sigue viendo el número)\nSELECT TOP 1 luz FROM lecturas WHERE nodo = '$nodo' AND luz IS NOT NULL ORDER BY ts DESC"
         }
       ],
       "fieldConfig": {
@@ -290,15 +293,15 @@
             "mode": "absolute",
             "steps": [
               {
-                "color": "purple",
+                "color": "yellow",
                 "value": null
               },
               {
-                "color": "yellow",
+                "color": "green",
                 "value": 10
               },
               {
-                "color": "orange",
+                "color": "yellow",
                 "value": 95
               }
             ]
@@ -319,7 +322,8 @@
         "textMode": "value",
         "justifyMode": "center",
         "orientation": "auto"
-      }
+      },
+      "description": "Luz del fotorresistor (A1). Fuera de rango solo es AVISO (amarillo), no dispara la alarma."
     },
     {
       "id": 5,
@@ -854,7 +858,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Temperatura y humedad",
+      "title": "Temperatura y humedad del aire (DHT11)",
       "datasource": {
         "type": "mssql",
         "uid": "mssql-invernadero"
@@ -905,7 +909,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Nivel de agua y luz",
+      "title": "Nivel de agua (A0) y luz (A1)",
       "datasource": {
         "type": "mssql",
         "uid": "mssql-invernadero"
